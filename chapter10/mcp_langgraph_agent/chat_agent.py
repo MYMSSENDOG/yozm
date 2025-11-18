@@ -13,7 +13,11 @@ from langchain_core.prompts import ChatPromptTemplate, MessagesPlaceholder
 from mcp import ClientSession
 from mcp.client.streamable_http import streamablehttp_client
 import uvicorn
+from dotenv import load_dotenv
+import os
 
+# .env 파일 로드
+load_dotenv()
 
 def create_prompt_template() -> ChatPromptTemplate:
     """에이전트를 위한 프롬프트 템플릿을 생성합니다."""
