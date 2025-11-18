@@ -2,7 +2,36 @@ import json
 import feedparser
 import httpx
 from bs4 import BeautifulSoup
-from langchain_openai import ChatOpenAI
+import urllib3
+# SSL 경고 비활성화
+urllib3.disable_warnings(urllib3.exceptions.InsecureRequestWarning)
+try:
+    from langchain_google_genai import ChatGoogleGenerativeAI
+except ImportError:
+    try:
+        from langchain_community.chat_models import ChatGoogleGenerativeAI
+    except ImportError:
+        # OpenAI 호환 API를 사용하는 방법
+        from langchain_openai import ChatOpenAI
+        # ChatGoogleGenerativeAI를 ChatOpenAI로 대체
+        class ChatGoogleGenerativeAI:
+            def __init__(self, model="gemini-2.5-flash", google_api_key=None, **kwargs):
+                api_key = google_api_key or os.environ.get("GOOGLE_API_KEY")
+                if not api_key:
+                    raise ValueError("GOOGLE_API_KEY가 필요합니다.")
+                self.llm = ChatOpenAI(
+                    model=model,
+                    openai_api_key=api_key,
+                    openai_api_base="https://generativelanguage.googleapis.com/v1beta/openai/",
+                    **kwargs
+                )
+            def __getattr__(self, name):
+                return getattr(self.llm, name)
+import os
+from dotenv import load_dotenv
+
+# .env 파일 로드
+load_dotenv()
 from langchain_core.prompts import ChatPromptTemplate
 from mcp.server.fastmcp import FastMCP
 from geopy.geocoders import Nominatim
@@ -30,23 +59,56 @@ def scrape_page_text(url: str) -> str:
 # ③ 도시명을 좌표로 변환하는 헬퍼 함수
 def get_coordinates(city_name: str) -> tuple[float, float]:
     """도시 이름을 받아 위도와 경도를 반환합니다."""
-    geolocator = Nominatim(user_agent="weather_app_langgraph")
-    location = geolocator.geocode(city_name)
-    if location:
-        return location.latitude, location.longitude
-    raise ValueError(f"좌표를 찾을 수 없습니다: {city_name}")
+    try:
+        geolocator = Nominatim(user_agent="weather_app_langgraph", timeout=10)
+        location = geolocator.geocode(city_name, timeout=10)
+        if location:
+            return location.latitude, location.longitude
+        raise ValueError(f"좌표를 찾을 수 없습니다: {city_name}")
+    except Exception as e:
+        # 주요 도시의 좌표를 하드코딩으로 대체
+        city_coords = {
+            "서울": (37.5665, 126.9780),
+            "부산": (35.1796, 129.0756),
+            "대구": (35.8714, 128.6014),
+            "인천": (37.4563, 126.7052),
+            "광주": (35.1595, 126.8526),
+            "대전": (36.3504, 127.3845),
+            "울산": (35.5384, 129.3114),
+            "수원": (37.2636, 127.0286),
+            "성남": (37.4201, 127.1266),
+            "고양": (37.6584, 126.8320),
+        }
+        # 도시명에서 매칭 시도
+        for city, coords in city_coords.items():
+            if city in city_name:
+                return coords
+        raise ValueError(f"좌표를 찾을 수 없습니다: {city_name} (에러: {str(e)})")
 
 
 @mcp.tool()
 def get_weather(city_name: str) -> str:
     """도시 이름을 받아 해당 도시의 현재 날씨 정보를 반환합니다."""
-    print(f"날씨 조회: {city_name}")
-    latitude, longitude = get_coordinates(city_name)
-    url = f"https://api.open-meteo.com/v1/forecast?latitude={latitude}&longitude={longitude}&current_weather=true"
-    response = httpx.get(url)
-    result = response.json()
-    print(result)
-    return json.dumps(result)
+    try:
+        print(f"날씨 조회: {city_name}")
+        latitude, longitude = get_coordinates(city_name)
+        url = f"https://api.open-meteo.com/v1/forecast?latitude={latitude}&longitude={longitude}&current_weather=true&timezone=Asia/Seoul"
+        response = httpx.get(url, verify=False, timeout=10)
+        if response.status_code == 200:
+            result = response.json()
+            current = result.get("current_weather", {})
+            if current:
+                weather_info = f"""도시: {city_name}
+온도: {current.get('temperature', 'N/A')}°C
+풍속: {current.get('windspeed', 'N/A')} km/h
+풍향: {current.get('winddirection', 'N/A')}°
+날씨 코드: {current.get('weathercode', 'N/A')}"""
+                return weather_info
+            return json.dumps(result, ensure_ascii=False)
+        else:
+            return f"날씨 정보를 가져올 수 없습니다. (상태 코드: {response.status_code})"
+    except Exception as e:
+        return f"날씨 조회 중 오류 발생: {str(e)}"
 
 
 # ④ 구글 뉴스 헤드라인 수집 도구
@@ -86,10 +148,32 @@ def get_news_headlines() -> str:
 @mcp.tool()
 def get_kbo_rank() -> str:
     """한국 프로야구 구단의 랭킹을 가져옵니다"""
-    result = httpx.get(
-        "https://sports.daum.net/prx/hermes/api/team/rank.json?leagueCode=kbo&seasonKey=2025"
-    )
-    return result.text
+    try:
+        # 현재 연도로 시즌 키 설정
+        from datetime import datetime
+        current_year = datetime.now().year
+        
+        # SSL 검증 비활성화 (필요시)
+        client = httpx.Client(verify=False, timeout=10)
+        
+        url = f"https://sports.daum.net/prx/hermes/api/team/rank.json?leagueCode=kbo&seasonKey={current_year}"
+        response = client.get(url)
+        
+        if response.status_code == 200:
+            data = response.json()
+            # JSON 응답을 읽기 쉬운 형식으로 변환
+            if isinstance(data, dict) and "list" in data:
+                teams = data["list"]
+                rank_list = []
+                for i, team in enumerate(teams[:10], 1):  # 상위 10개 팀만
+                    name = team.get("name", "알 수 없음")
+                    rank_list.append(f"{i}. {name}")
+                return "\n".join(rank_list) if rank_list else "랭킹 정보를 찾을 수 없습니다."
+            return json.dumps(data, ensure_ascii=False)
+        else:
+            return f"프로야구 랭킹을 가져올 수 없습니다. (상태 코드: {response.status_code})"
+    except Exception as e:
+        return f"프로야구 랭킹 조회 중 오류 발생: {str(e)}"
 
 
 # ⑥ 하드코딩된 일정 반환 도구
@@ -104,19 +188,30 @@ def today_schedule() -> str:
 @mcp.tool()
 def daily_quote() -> str:
     """사용자에게 영감을 주는 명언을 출력합니다"""
-    chat_model = ChatOpenAI(model="gpt-5-mini")
-    prompt = ChatPromptTemplate.from_messages(
-        [
-            (
-                "system",
-                "당신은 오늘 하루의 명언을 알려주는 도우미입니다. 사용자의 명언 요청이 있을시 명언만 출력합니다.",
-            ),
-            ("human", "오늘의 명언을 출력해주세요. "),
-        ]
-    )
-    chain = prompt | chat_model
-    response = chain.invoke({})
-    return response.content
+    try:
+        google_api_key = os.environ.get("GOOGLE_API_KEY")
+        if not google_api_key:
+            return "GOOGLE_API_KEY 환경변수가 설정되지 않았습니다."
+        
+        chat_model = ChatGoogleGenerativeAI(
+            model="gemini-2.5-flash",
+            google_api_key=google_api_key,
+            temperature=0.7
+        )
+        prompt = ChatPromptTemplate.from_messages(
+            [
+                (
+                    "system",
+                    "당신은 오늘 하루의 명언을 알려주는 도우미입니다. 사용자의 명언 요청이 있을시 명언만 출력합니다.",
+                ),
+                ("human", "오늘의 명언을 출력해주세요. "),
+            ]
+        )
+        chain = prompt | chat_model
+        response = chain.invoke({})
+        return response.content if hasattr(response, 'content') else str(response)
+    except Exception as e:
+        return f"명언 생성 중 오류 발생: {str(e)}"
 
 
 # ⑧ 종합 브리핑 도구 (다른 도구들을 순차적으로 호출)

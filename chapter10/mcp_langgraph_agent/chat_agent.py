@@ -6,7 +6,7 @@ from fastapi.staticfiles import StaticFiles
 from fastapi.templating import Jinja2Templates
 from langgraph.prebuilt import create_react_agent
 from langgraph.checkpoint.memory import InMemorySaver
-from langchain_openai import ChatOpenAI
+from langchain_google_genai import ChatGoogleGenerativeAI
 from langchain_mcp_adapters.tools import load_mcp_tools
 from langchain_core.messages import HumanMessage
 from langchain_core.prompts import ChatPromptTemplate, MessagesPlaceholder
@@ -53,7 +53,17 @@ def create_agent(tools):
     """주어진 도구를 사용하여 에이전트를 생성합니다."""
     memory = InMemorySaver()
     prompt = create_prompt_template()
-    llm = ChatOpenAI(model="gpt-5-mini")
+    
+    # Google API 키 확인
+    google_api_key = os.environ.get("GOOGLE_API_KEY")
+    if not google_api_key:
+        raise ValueError("GOOGLE_API_KEY 환경변수가 설정되지 않았습니다. .env 파일을 확인해주세요.")
+    
+    llm = ChatGoogleGenerativeAI(
+        model="gemini-2.5-flash",
+        google_api_key=google_api_key,
+        temperature=0.7
+    )
     return create_react_agent(llm, tools, checkpointer=memory, prompt=prompt)
 
 
